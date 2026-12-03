@@ -1,0 +1,122 @@
+name: Balikci Stockfish benchmark
+on:
+  push:
+    paths:
+      - '.github/workflows/stockfish-benchmark.yml'
+      - 'index.html'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install reference engine
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y stockfish
+          python3 -m venv /tmp/balikci-venv
+          /tmp/balikci-venv/bin/pip install python-chess==1.999
+      - name: Run independent tests and matches
+        shell: bash
+        run: |
+          cat > /tmp/worker.js <<'JS'
+          const fs=require('fs'),readline=require('readline');
+          const html=fs.readFileSync('index.html','utf8');
+          const script=html.match(/<script>([\s\S]*?)<\/script>/)[1];
+          const mod={exports:{}};
+          new Function('module',script)(mod);
+          const e=mod.exports;
+          const perft=(s,d)=>d===0?1:e.legal(s).reduce((n,m)=>n+perft(e.apply(s,m),d-1),0);
+          readline.createInterface({input:process.stdin}).on('line',line=>{
+            try{
+              const q=JSON.parse(line),s=e.fen(q.fen);
+              if(q.depth!==undefined){console.log(JSON.stringify({perft:perft(s,q.depth)}));return;}
+              const all=e.rank(s,q.risk??.85,e.profileFrom(q.observed||[]),q.hist||[]);
+              const a=e.choose(all,q.risk??.85);
+              console.log(JSON.stringify({legal:e.legal(s).map(e.key).sort(),move:a?e.key(a.m):null,grade:a?e.grade(a,all):null,candidates:e.triple(all).map(x=>({label:x.label,move:e.key(x.a.m)}))}));
+            }catch(err){console.log(JSON.stringify({error:String(err)}))}
+          });
+          JS
+          cat > /tmp/benchmark.py <<'PY'
+          import chess, chess.engine, chess.pgn, json, subprocess, time
+          from pathlib import Path
+          worker=subprocess.Popen(['node','/tmp/worker.js'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,bufsize=1)
+          def ask(board,**kwargs):
+              worker.stdin.write(json.dumps(dict(fen=board.fen(en_passant='fen'),**kwargs))+'\n')
+              worker.stdin.flush()
+              r=json.loads(worker.stdout.readline())
+              if 'error' in r: raise RuntimeError(r['error'])
+              return r
+          sf=chess.engine.SimpleEngine.popen_uci('/usr/games/stockfish')
+          sf.configure({'Threads':1,'Hash':32,'Skill Level':20})
+          print('Reference:',sf.id,flush=True)
+          results={'stockfish':sf.id,'risk':85,'match_depth':6,'review_depth':12,'perft':[],'tactics':[],'games':[]}
+          positions=[
+              ('start',chess.STARTING_FEN,4,197281),
+              ('kiwipete','r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1',3,97862),
+              ('endgame','8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1',4,43238),
+              ('promotion','r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1',3,9467)]
+          def reference_perft(b,d):
+              if not d:return 1
+              total=0
+              for m in list(b.legal_moves):
+                  b.push(m);total+=reference_perft(b,d-1);b.pop()
+              return total
+          for name,fen,d,expected in positions:
+              b=chess.Board(fen);v=ask(b,depth=d)['perft'];ref=reference_perft(b,d)
+              row=dict(name=name,depth=d,balikci=v,reference=ref,pass_test=v==ref==expected)
+              results['perft'].append(row);print(row,flush=True);assert row['pass_test']
+          def review(b,m):
+              best=sf.analyse(b,chess.engine.Limit(depth=12))
+              played=sf.analyse(b,chess.engine.Limit(depth=12),root_moves=[m])
+              a=best['score'].pov(b.turn);c=played['score'].pov(b.turn)
+              return dict(best=best['pv'][0].uci(),best_score=str(a),played_score=str(c),cp_loss=max(0,a.score(mate_score=100000)-c.score(mate_score=100000)) if not a.is_mate() and not c.is_mate() else None)
+          def checked_choice(b,**kwargs):
+              r=ask(b,**kwargs);assert set(r['legal'])=={m.uci() for m in b.legal_moves},'legal moves mismatch'
+              m=chess.Move.from_uci(r['move']);assert m in b.legal_moves;return r,m
+          tactics=[
+              ('mate1','7k/5Q2/6K1/8/8/8/8/8 w - - 0 1'),
+              ('hanging_queen','4k3/8/8/3q4/4P3/8/8/4K3 w - - 0 1'),
+              ('promotion','7k/P7/8/8/8/8/8/7K w - - 0 1'),
+              ('kiwipete',positions[1][1]),
+              ('rook_endgame',positions[2][1])]
+          for name,fen in tactics:
+              b=chess.Board(fen);assert b.is_valid()
+              r,m=checked_choice(b);row=dict(name=name,move=m.uci(),grade=r['grade'],candidates=r['candidates'],**review(b,m))
+              results['tactics'].append(row);print(row,flush=True)
+          for color in [chess.WHITE,chess.BLACK]:
+              b=chess.Board();g=chess.pgn.Game();g.headers['White']='Balikci' if color else sf.id['name'];g.headers['Black']=sf.id['name'] if color else 'Balikci';node=g;obs=[];losses=[];moves=[];start=time.monotonic()
+              for ply in range(100):
+                  if b.is_game_over(claim_draw=True):break
+                  if b.turn==color:
+                      r,m=checked_choice(b,hist=moves,observed=obs)
+                      if len(losses)<12:
+                          rev=review(b,m);losses.append(rev)
+                      print('Balikci',b.fullmove_number,b.san(m),r['grade'],flush=True)
+                  else:
+                      m=sf.play(b,chess.engine.Limit(depth=6)).move
+                      obs.append(dict(capture=b.is_capture(m),check=b.gives_check(m),earlyQueen=b.fullmove_number<7 and b.piece_type_at(m.from_square)==chess.QUEEN,pawn=b.piece_type_at(m.from_square)==chess.PAWN))
+                  moves.append(m.uci());b.push(m);node=node.add_variation(m)
+              outcome=b.outcome(claim_draw=True);result=outcome.result() if outcome else '*'
+              g.headers['Result']=result
+              Path('benchmark-'+('white' if color else 'black')+'.pgn').write_text(str(g)+'\n')
+              final=sf.analyse(b,chess.engine.Limit(depth=12))['score'].pov(color) if not outcome else None
+              row=dict(color='white' if color else 'black',result=result,termination=outcome.termination.name if outcome else '100-ply cap',plies=len(moves),seconds=round(time.monotonic()-start,2),final_score=str(final) if final is not None else None,reviewed_moves=losses)
+              results['games'].append(row);print(row,flush=True)
+          sf.quit();worker.terminate()
+          Path('benchmark.json').write_text(json.dumps(results,indent=2))
+          print(json.dumps(results,indent=2),flush=True)
+          PY
+          /tmp/balikci-venv/bin/python -u /tmp/benchmark.py | tee benchmark.log
+          test -f benchmark.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stockfish-benchmark
+          path: |
+            benchmark.json
+            benchmark.log
+            benchmark-*.pgn
