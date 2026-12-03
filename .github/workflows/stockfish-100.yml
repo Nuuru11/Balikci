@@ -1,0 +1,159 @@
+name: Balikci vs Stockfish - 100 games
+on:
+  push:
+    paths:
+      - '.github/workflows/stockfish-100.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  matches:
+    strategy:
+      fail-fast: false
+      matrix:
+        depth: [1, 2, 3, 4, 6]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      MATCH_DEPTH: ${{ matrix.depth }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install engines
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y stockfish
+          python3 -m venv /tmp/balikci-venv
+          /tmp/balikci-venv/bin/pip install python-chess==1.999
+      - name: Play 20 games
+        shell: bash
+        run: |
+          cat > /tmp/worker.js <<'JS'
+          const fs=require('fs'),readline=require('readline');
+          const html=fs.readFileSync('index.html','utf8');
+          const script=html.match(/<script>([\s\S]*?)<\/script>/)[1];
+          const mod={exports:{}};
+          new Function('module',script)(mod);
+          const e=mod.exports;
+          const perft=(s,d)=>d===0?1:e.legal(s).reduce((n,m)=>n+perft(e.apply(s,m),d-1),0);
+          readline.createInterface({input:process.stdin}).on('line',line=>{
+            try{
+              const q=JSON.parse(line),s=e.fen(q.fen);
+              if(q.depth!==undefined){console.log(JSON.stringify({perft:perft(s,q.depth)}));return;}
+              const all=e.rank(s,q.risk??.85,e.profileFrom(q.observed||[]),q.hist||[]);
+              const a=e.choose(all,q.risk??.85);
+              console.log(JSON.stringify({legal:e.legal(s).map(e.key).sort(),move:a?e.key(a.m):null,grade:a?e.grade(a,all):null,candidates:e.triple(all).map(x=>({label:x.label,move:e.key(x.a.m)}))}));
+            }catch(err){console.log(JSON.stringify({error:String(err)}))}
+          });
+          JS
+          cat > /tmp/tournament.py <<'PY'
+          import chess, chess.engine, chess.pgn, json, subprocess, os, time
+          from pathlib import Path
+          from collections import Counter
+          depth=int(os.environ['MATCH_DEPTH'])
+          openings=[
+           ('Initial',''),
+           ('Italian','e2e4 e7e5 g1f3 b8c6 f1c4'),
+           ('Sicilian','e2e4 c7c5'),
+           ('French','e2e4 e7e6 d2d4 d7d5'),
+           ('Caro-Kann','e2e4 c7c6 d2d4 d7d5'),
+           ('Queens Gambit','d2d4 d7d5 c2c4'),
+           ('Kings Indian','d2d4 g8f6 c2c4 g7g6 b1c3 f8g7'),
+           ('English','c2c4 e7e5'),
+           ('Kings Gambit','e2e4 e7e5 f2f4'),
+           ('Alien Gambit setup','e2e4 c7c6 d2d4 d7d5 b1c3 d5e4 c3e4 g8f6 e4g5 h7h6')]
+          worker=subprocess.Popen(['node','/tmp/worker.js'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,bufsize=1)
+          sf=chess.engine.SimpleEngine.popen_uci('/usr/games/stockfish')
+          review=chess.engine.SimpleEngine.popen_uci('/usr/games/stockfish')
+          for e in (sf,review): e.configure({'Threads':1,'Hash':32,'Skill Level':20})
+          def ask(b,hist,obs):
+              worker.stdin.write(json.dumps(dict(fen=b.fen(en_passant='fen'),risk=.85,hist=hist,observed=obs))+'\n')
+              worker.stdin.flush()
+              line=worker.stdout.readline()
+              if not line: raise RuntimeError('Balikci worker stopped')
+              r=json.loads(line)
+              if 'error' in r: raise RuntimeError(r['error'])
+              assert set(r['legal'])=={m.uci() for m in b.legal_moves}
+              m=chess.Move.from_uci(r['move'])
+              assert m in b.legal_moves
+              return r,m
+          rows=[]
+          out=Path('results');out.mkdir(exist_ok=True)
+          with (out/f'depth-{depth}.pgn').open('w') as pgn:
+              for name,opening in openings:
+                  for color in (chess.WHITE,chess.BLACK):
+                      b=chess.Board();g=chess.pgn.Game()
+                      g.headers.update({'Event':f'Balikci 100 - depth {depth}','White':'Balikci v0.2' if color else sf.id['name'],'Black':sf.id['name'] if color else 'Balikci v0.2','Opening':name})
+                      node=g;hist=[];obs=[];grades=Counter();losses=[];mate_errors=0;bal_moves=0;start=time.monotonic()
+                      for u in opening.split():
+                          m=b.parse_uci(u);b.push(m);node=node.add_variation(m);hist.append(u)
+                      gamekey=object()
+                      for _ in range(200-len(hist)):
+                          if b.is_game_over(claim_draw=True):break
+                          if b.turn==color:
+                              r,m=ask(b,hist,obs);grades[r['grade']]+=1;bal_moves+=1
+                              best=review.analyse(b,chess.engine.Limit(depth=10),game=gamekey)['score'].pov(color)
+                              played=review.analyse(b,chess.engine.Limit(depth=10),root_moves=[m],game=gamekey)['score'].pov(color)
+                              if not best.is_mate() and not played.is_mate():
+                                  losses.append(max(0,best.score()-played.score()))
+                              elif (not best.is_mate() and played.is_mate() and played.score(mate_score=100000)<0) or (best.is_mate() and best.score(mate_score=100000)>0 and (not played.is_mate() or played.score(mate_score=100000)<0)):
+                                  mate_errors+=1
+                          else:
+                              m=sf.play(b,chess.engine.Limit(depth=depth),game=gamekey).move
+                              obs.append(dict(capture=b.is_capture(m),check=b.gives_check(m),earlyQueen=b.fullmove_number<7 and b.piece_type_at(m.from_square)==chess.QUEEN,pawn=b.piece_type_at(m.from_square)==chess.PAWN))
+                          hist.append(m.uci());b.push(m);node=node.add_variation(m)
+                      outcome=b.outcome(claim_draw=True);result=outcome.result() if outcome else '*'
+                      g.headers['Result']=result
+                      g.headers['Termination']=outcome.termination.name if outcome else '200 ply cap'
+                      pgn.write(str(g)+'\n\n');pgn.flush()
+                      wdl='unfinished' if not outcome else 'draw' if outcome.winner is None else 'win' if outcome.winner==color else 'loss'
+                      row=dict(depth=depth,opening=name,color='white' if color else 'black',result=result,wdl=wdl,termination=g.headers['Termination'],plies=len(hist),balikci_moves=bal_moves,grades=dict(grades),cp_loss_sum=sum(losses),cp_loss_n=len(losses),mate_errors=mate_errors,seconds=round(time.monotonic()-start,2))
+                      rows.append(row)
+                      (out/f'depth-{depth}.json').write_text(json.dumps({'stockfish':sf.id,'risk':85,'review_depth':10,'games':rows},indent=2))
+                      print('GAME',len(rows),'/20',json.dumps(row),flush=True)
+          sf.quit();review.quit();worker.terminate()
+          assert len(rows)==20
+          PY
+          /tmp/balikci-venv/bin/python -u /tmp/tournament.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stockfish-depth-${{ matrix.depth }}
+          path: results/
+  summary:
+    needs: matches
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: stockfish-depth-*
+          path: results
+          merge-multiple: true
+      - name: Aggregate verified games
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from collections import Counter
+          rows=[]
+          for p in sorted(Path('results').glob('depth-*.json')):
+              rows.extend(json.loads(p.read_text())['games'])
+          def stats(g):
+              c=Counter(x['wdl'] for x in g); n=sum(x['cp_loss_n'] for x in g)
+              return dict(games=len(g),wins=c['win'],draws=c['draw'],losses=c['loss'],unfinished=c['unfinished'],mean_cp_loss=round(sum(x['cp_loss_sum'] for x in g)/n,2) if n else None,reviewed_nonmate_moves=n,mate_errors=sum(x['mate_errors'] for x in g),grades=dict(sum((Counter(x['grades']) for x in g),Counter())))
+          result={'overall':stats(rows),'by_depth':{d:stats([x for x in rows if x['depth']==d]) for d in [1,2,3,4,6]},'by_color':{c:stats([x for x in rows if x['color']==c]) for c in ['white','black']}}
+          Path('results/summary.json').write_text(json.dumps(result,indent=2))
+          print(json.dumps(result,indent=2))
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write('# Balikci vs Stockfish: '+str(len(rows))+'/100 games recorded\n\n')
+              f.write('| Depth | Games | Wins | Draws | Losses | Unfinished | Mean CP loss |\n|---|---:|---:|---:|---:|---:|---:|\n')
+              for d,s in result['by_depth'].items():
+                  f.write(f"| {d} | {s['games']} | {s['wins']} | {s['draws']} | {s['losses']} | {s['unfinished']} | {s['mean_cp_loss']} |\n")
+          assert len(rows)==100,'Incomplete tournament'
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stockfish-100-results
+          path: results/
