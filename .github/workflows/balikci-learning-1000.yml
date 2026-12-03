@@ -1,0 +1,349 @@
+name: Balikci v0.4 - 1000 games and learning
+on:
+  push:
+    paths:
+      - '.github/workflows/balikci-learning-1000.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  train:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      MODE: train
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test engines
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y stockfish
+          python3 -m venv /tmp/balikci-venv
+          /tmp/balikci-venv/bin/pip install python-chess==1.999
+      - name: Play and review games
+        shell: bash
+        run: |
+          cat > /tmp/worker.js <<'JS'
+          const fs=require('fs'),readline=require('readline');
+          const html=fs.readFileSync('balikci-v04.html','utf8'),script=html.match(/<script>([\s\S]*?)<\/script>/)[1],mod={exports:{}};
+          new Function('module',script)(mod);const e=mod.exports;
+          readline.createInterface({input:process.stdin}).on('line',line=>{try{const q=JSON.parse(line);if(q.cmd==='new'){console.log(JSON.stringify(e.newModel()));return;}if(q.cmd==='learn'){const model=q.model;if(!e.validModel(model))throw Error('Invalid model');for(const x of q.lessons){const s=e.fen(x.fen),ms=e.legal(s),a=ms.find(m=>e.key(m)===x.played),b=ms.find(m=>e.key(m)===x.best);if(a&&b)e.learnError(model,s,a,b,x.loss);}model.games++;console.log(JSON.stringify(model));return;}if(q.cmd!=='move')throw Error('Unknown command');const s=e.fen(q.fen),all=e.rank(s,.85,e.profileFrom(q.observed||[]),q.hist||[],{nodes:4000,ms:1e9,maxDepth:6,model:q.model}),a=e.choose(all,.85);console.log(JSON.stringify({legal:e.legal(s).map(e.key),move:a?e.key(a.m):null,grade:a?e.grade(a,all):null,depth:a?a.depth:0}));}catch(err){console.log(JSON.stringify({error:String(err)}));}});
+          JS
+          cat > /tmp/tournament.py <<'PY'
+          import chess, chess.engine, chess.pgn, json, os, subprocess, random, time
+          from pathlib import Path
+          from collections import Counter
+          mode=os.environ['MODE']; shard=int(os.environ['SHARD'])
+          out=Path('results');out.mkdir(exist_ok=True)
+          train_openings=[
+           ('Initial',''),('Italian','e4 e5 Nf3 Nc6 Bc4'),('Sicilian','e4 c5'),
+           ('French','e4 e6 d4 d5'),('Caro-Kann','e4 c6 d4 d5'),('Queens Gambit','d4 d5 c4'),
+           ('Kings Indian','d4 Nf6 c4 g6 Nc3 Bg7'),('English','c4 e5'),
+           ('Kings Gambit','e4 e5 f4'),('Alien setup','e4 c6 d4 d5 Nc3 dxe4 Nxe4 Nf6 Ng5 h6'),
+           ('Scotch','e4 e5 Nf3 Nc6 d4'),('Pirc','e4 d6 d4 Nf6 Nc3 g6'),
+           ('Scandinavian','e4 d5 exd5 Qxd5'),('Vienna','e4 e5 Nc3 Nf6'),
+           ('Dutch','d4 f5'),('Benko setup','d4 Nf6 c4 c5 d5 b5'),
+           ('Reti','Nf3 d5 c4'),('London','d4 d5 Bf4 Nf6'),
+           ('Evans setup','e4 e5 Nf3 Nc6 Bc4 Bc5 b4'),('Budapest','d4 Nf6 c4 e5')]
+          heldout=[
+           ('Ruy Lopez','e4 e5 Nf3 Nc6 Bb5'),('Nimzo Indian','d4 Nf6 c4 e6 Nc3 Bb4'),
+           ('Sicilian Dragon','e4 c5 Nf3 d6 d4 cxd4 Nxd4 Nf6 Nc3 g6'),
+           ('French Advance','e4 e6 d4 d5 e5'),('Caro Advance','e4 c6 d4 d5 e5'),
+           ('Slav','d4 d5 c4 c6'),('Catalan','d4 Nf6 c4 e6 g3'),
+           ('Danish','e4 e5 d4 exd4 c3'),('Smith Morra','e4 c5 d4 cxd4 c3'),
+           ('Alekhine','e4 Nf6 e5 Nd5')]
+          depths=[1,2,3,4,6]
+          def opening_board(line):
+              b=chess.Board()
+              for san in line.split(): b.push_san(san)
+              return b
+          for _,line in train_openings+heldout: opening_board(line)
+          worker=subprocess.Popen(['node','/tmp/worker.js'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,bufsize=1)
+          def ask(**q):
+              worker.stdin.write(json.dumps(q)+'\n');worker.stdin.flush()
+              line=worker.stdout.readline()
+              if not line:raise RuntimeError('Worker exited')
+              r=json.loads(line)
+              if 'error' in r:raise RuntimeError(r['error'])
+              return r
+          sf=chess.engine.SimpleEngine.popen_uci('/usr/games/stockfish')
+          teacher=chess.engine.SimpleEngine.popen_uci('/usr/games/stockfish')
+          for eng in (sf,teacher):eng.configure({'Threads':1,'Hash':32,'Skill Level':20})
+          print('REFERENCE',sf.id,flush=True)
+          base=ask(cmd='new')
+          trained=json.loads(Path('training/trained-model.json').read_text()) if mode=='eval' else None
+          if mode=='eval':assert trained['games']==800
+          rng=random.Random(4100+shard)
+          if mode=='train':
+              choices=[train_openings[(shard*3+j)%len(train_openings)] for j in range(10)]
+              schedule=[(dep,name,line,col,'learning') for dep in depths for name,line in choices for col in [True,False]]
+              rng.shuffle(schedule)
+              model=base
+          else:
+              schedule=[(depths[shard],name,line,col,variant) for name,line in heldout for col in [True,False] for variant in ['baseline','trained']]
+              model=base
+          rows=[];prefix=f'{mode}-{shard}';start_all=time.monotonic()
+          with (out/f'{prefix}.pgn').open('w') as pgn, (out/f'{prefix}-lessons.jsonl').open('w') as lessonlog:
+              for i,(dep,name,line,color,variant) in enumerate(schedule):
+                  if mode=='eval':model=trained if variant=='trained' else base
+                  b=chess.Board();g=chess.pgn.Game();g.headers.update({'Event':'Balikci v0.4 '+variant,'White':'Balikci' if color else sf.id['name'],'Black':sf.id['name'] if color else 'Balikci','Opening':name,'Round':str(i+1)})
+                  node=g;hist=[];obs=[];grades=Counter();searched=Counter();losses=[];mate_errors=0;lessons=[];start=time.monotonic();gamekey=object()
+                  for san in line.split():
+                      m=b.parse_san(san);hist.append(m.uci());b.push(m);node=node.add_variation(m)
+                  for _ in range(200-len(hist)):
+                      if b.is_game_over(claim_draw=True):break
+                      if b.turn==color:
+                          fen=b.fen(en_passant='fen')
+                          r=ask(cmd='move',fen=fen,hist=hist,observed=obs,model=model)
+                          assert set(r['legal'])=={m.uci() for m in b.legal_moves},'move generation mismatch'
+                          m=chess.Move.from_uci(r['move']);assert m in b.legal_moves
+                          grades[r['grade']]+=1;searched[str(r['depth'])]+=1
+                          best=teacher.analyse(b,chess.engine.Limit(depth=8),game=gamekey)
+                          played=teacher.analyse(b,chess.engine.Limit(depth=8),root_moves=[m],game=gamekey)
+                          a=best['score'].pov(color);c=played['score'].pov(color)
+                          loss=None
+                          if not a.is_mate() and not c.is_mate():
+                              loss=max(0,a.score()-c.score());losses.append(loss)
+                          elif (not a.is_mate() and c.is_mate() and c.score(mate_score=100000)<0) or (a.is_mate() and a.score(mate_score=100000)>0 and (not c.is_mate() or c.score(mate_score=100000)<0)):
+                              mate_errors+=1;loss=400
+                          bm=best['pv'][0]
+                          if mode=='train' and loss is not None and loss>=65 and bm!=m:
+                              lessons.append(dict(fen=fen,played=m.uci(),best=bm.uci(),loss=loss/100))
+                      else:
+                          m=sf.play(b,chess.engine.Limit(depth=dep),game=gamekey).move
+                          pc=b.piece_type_at(m.from_square);file=chess.square_file(m.to_square)
+                          obs.append(dict(capture=b.is_capture(m),check=b.gives_check(m),earlyQueen=b.fullmove_number<7 and pc==chess.QUEEN,pawn=pc==chess.PAWN,wing=pc==chess.PAWN and file in (0,1,6,7),center=pc==chess.PAWN and file in (3,4),castle=b.is_castling(m),repeat=b.fullmove_number<=10 and pc!=chess.PAWN and len(hist)>=2 and hist[-2][2:4]==m.uci()[:2],opening=b.fullmove_number<=10))
+                      hist.append(m.uci());b.push(m);node=node.add_variation(m)
+                  outcome=b.outcome(claim_draw=True);result=outcome.result() if outcome else '*'
+                  g.headers['Result']=result;g.headers['Termination']=outcome.termination.name if outcome else '200-ply cap'
+                  pgn.write(str(g)+'\n\n');pgn.flush()
+                  wdl='unfinished' if not outcome else 'draw' if outcome.winner is None else 'win' if outcome.winner==color else 'loss'
+                  nlearn=0
+                  if mode=='train':
+                      old=model['lessons'];model=ask(cmd='learn',model=model,lessons=lessons);nlearn=model['lessons']-old
+                      for lesson in lessons:lessonlog.write(json.dumps({'game':i+1,**lesson})+'\n')
+                      lessonlog.flush()
+                      (out/f'{prefix}-model.json').write_text(json.dumps(model,indent=2))
+                  row=dict(mode=mode,variant=variant,depth=dep,opening=name,color='white' if color else 'black',result=result,wdl=wdl,termination=g.headers['Termination'],plies=len(hist),grades=dict(grades),search_depths=dict(searched),cp_loss_sum=sum(losses),cp_loss_n=len(losses),mate_errors=mate_errors,lessons=nlearn,seconds=round(time.monotonic()-start,2))
+                  rows.append(row);(out/f'{prefix}-games.json').write_text(json.dumps(rows,indent=2))
+                  print('GAME',i+1,'/',len(schedule),json.dumps(row),flush=True)
+          sf.quit();teacher.quit();worker.terminate()
+          assert len(rows)==(100 if mode=='train' else 40)
+          print('DONE',mode,shard,len(rows),round(time.monotonic()-start_all,2),flush=True)
+          PY
+          /tmp/balikci-venv/bin/python -u /tmp/tournament.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: train-${{ matrix.shard }}
+          path: results/
+  merge:
+    needs: train
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: train-*
+          merge-multiple: true
+          path: training
+      - name: Merge learning from 800 games
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          models=[json.loads(p.read_text()) for p in sorted(Path('training').glob('train-*-model.json'))]
+          assert len(models)==8 and sum(m['games'] for m in models)==800
+          lessons=sum(m['lessons'] for m in models)
+          assert lessons>0
+          model={'schema':'balikci-v04','games':800,'lessons':lessons,'weights':[sum(m['weights'][i]*m['lessons'] for m in models)/lessons for i in range(9)]}
+          assert all(abs(w)<=.75 for w in model['weights'])
+          Path('training/trained-model.json').write_text(json.dumps(model,indent=2))
+          print(json.dumps(model,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trained-model
+          path: training/trained-model.json
+  evaluate:
+    needs: merge
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      MODE: eval
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test engines
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y stockfish
+          python3 -m venv /tmp/balikci-venv
+          /tmp/balikci-venv/bin/pip install python-chess==1.999
+      - uses: actions/download-artifact@v4
+        with:
+          name: trained-model
+          path: training
+      - name: Play and review games
+        shell: bash
+        run: |
+          cat > /tmp/worker.js <<'JS'
+          const fs=require('fs'),readline=require('readline');
+          const html=fs.readFileSync('balikci-v04.html','utf8'),script=html.match(/<script>([\s\S]*?)<\/script>/)[1],mod={exports:{}};
+          new Function('module',script)(mod);const e=mod.exports;
+          readline.createInterface({input:process.stdin}).on('line',line=>{try{const q=JSON.parse(line);if(q.cmd==='new'){console.log(JSON.stringify(e.newModel()));return;}if(q.cmd==='learn'){const model=q.model;if(!e.validModel(model))throw Error('Invalid model');for(const x of q.lessons){const s=e.fen(x.fen),ms=e.legal(s),a=ms.find(m=>e.key(m)===x.played),b=ms.find(m=>e.key(m)===x.best);if(a&&b)e.learnError(model,s,a,b,x.loss);}model.games++;console.log(JSON.stringify(model));return;}if(q.cmd!=='move')throw Error('Unknown command');const s=e.fen(q.fen),all=e.rank(s,.85,e.profileFrom(q.observed||[]),q.hist||[],{nodes:4000,ms:1e9,maxDepth:6,model:q.model}),a=e.choose(all,.85);console.log(JSON.stringify({legal:e.legal(s).map(e.key),move:a?e.key(a.m):null,grade:a?e.grade(a,all):null,depth:a?a.depth:0}));}catch(err){console.log(JSON.stringify({error:String(err)}));}});
+          JS
+          cat > /tmp/tournament.py <<'PY'
+          import chess, chess.engine, chess.pgn, json, os, subprocess, random, time
+          from pathlib import Path
+          from collections import Counter
+          mode=os.environ['MODE']; shard=int(os.environ['SHARD'])
+          out=Path('results');out.mkdir(exist_ok=True)
+          train_openings=[
+           ('Initial',''),('Italian','e4 e5 Nf3 Nc6 Bc4'),('Sicilian','e4 c5'),
+           ('French','e4 e6 d4 d5'),('Caro-Kann','e4 c6 d4 d5'),('Queens Gambit','d4 d5 c4'),
+           ('Kings Indian','d4 Nf6 c4 g6 Nc3 Bg7'),('English','c4 e5'),
+           ('Kings Gambit','e4 e5 f4'),('Alien setup','e4 c6 d4 d5 Nc3 dxe4 Nxe4 Nf6 Ng5 h6'),
+           ('Scotch','e4 e5 Nf3 Nc6 d4'),('Pirc','e4 d6 d4 Nf6 Nc3 g6'),
+           ('Scandinavian','e4 d5 exd5 Qxd5'),('Vienna','e4 e5 Nc3 Nf6'),
+           ('Dutch','d4 f5'),('Benko setup','d4 Nf6 c4 c5 d5 b5'),
+           ('Reti','Nf3 d5 c4'),('London','d4 d5 Bf4 Nf6'),
+           ('Evans setup','e4 e5 Nf3 Nc6 Bc4 Bc5 b4'),('Budapest','d4 Nf6 c4 e5')]
+          heldout=[
+           ('Ruy Lopez','e4 e5 Nf3 Nc6 Bb5'),('Nimzo Indian','d4 Nf6 c4 e6 Nc3 Bb4'),
+           ('Sicilian Dragon','e4 c5 Nf3 d6 d4 cxd4 Nxd4 Nf6 Nc3 g6'),
+           ('French Advance','e4 e6 d4 d5 e5'),('Caro Advance','e4 c6 d4 d5 e5'),
+           ('Slav','d4 d5 c4 c6'),('Catalan','d4 Nf6 c4 e6 g3'),
+           ('Danish','e4 e5 d4 exd4 c3'),('Smith Morra','e4 c5 d4 cxd4 c3'),
+           ('Alekhine','e4 Nf6 e5 Nd5')]
+          depths=[1,2,3,4,6]
+          def opening_board(line):
+              b=chess.Board()
+              for san in line.split(): b.push_san(san)
+              return b
+          for _,line in train_openings+heldout: opening_board(line)
+          worker=subprocess.Popen(['node','/tmp/worker.js'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,bufsize=1)
+          def ask(**q):
+              worker.stdin.write(json.dumps(q)+'\n');worker.stdin.flush()
+              line=worker.stdout.readline()
+              if not line:raise RuntimeError('Worker exited')
+              r=json.loads(line)
+              if 'error' in r:raise RuntimeError(r['error'])
+              return r
+          sf=chess.engine.SimpleEngine.popen_uci('/usr/games/stockfish')
+          teacher=chess.engine.SimpleEngine.popen_uci('/usr/games/stockfish')
+          for eng in (sf,teacher):eng.configure({'Threads':1,'Hash':32,'Skill Level':20})
+          print('REFERENCE',sf.id,flush=True)
+          base=ask(cmd='new')
+          trained=json.loads(Path('training/trained-model.json').read_text()) if mode=='eval' else None
+          if mode=='eval':assert trained['games']==800
+          rng=random.Random(4100+shard)
+          if mode=='train':
+              choices=[train_openings[(shard*3+j)%len(train_openings)] for j in range(10)]
+              schedule=[(dep,name,line,col,'learning') for dep in depths for name,line in choices for col in [True,False]]
+              rng.shuffle(schedule)
+              model=base
+          else:
+              schedule=[(depths[shard],name,line,col,variant) for name,line in heldout for col in [True,False] for variant in ['baseline','trained']]
+              model=base
+          rows=[];prefix=f'{mode}-{shard}';start_all=time.monotonic()
+          with (out/f'{prefix}.pgn').open('w') as pgn, (out/f'{prefix}-lessons.jsonl').open('w') as lessonlog:
+              for i,(dep,name,line,color,variant) in enumerate(schedule):
+                  if mode=='eval':model=trained if variant=='trained' else base
+                  b=chess.Board();g=chess.pgn.Game();g.headers.update({'Event':'Balikci v0.4 '+variant,'White':'Balikci' if color else sf.id['name'],'Black':sf.id['name'] if color else 'Balikci','Opening':name,'Round':str(i+1)})
+                  node=g;hist=[];obs=[];grades=Counter();searched=Counter();losses=[];mate_errors=0;lessons=[];start=time.monotonic();gamekey=object()
+                  for san in line.split():
+                      m=b.parse_san(san);hist.append(m.uci());b.push(m);node=node.add_variation(m)
+                  for _ in range(200-len(hist)):
+                      if b.is_game_over(claim_draw=True):break
+                      if b.turn==color:
+                          fen=b.fen(en_passant='fen')
+                          r=ask(cmd='move',fen=fen,hist=hist,observed=obs,model=model)
+                          assert set(r['legal'])=={m.uci() for m in b.legal_moves},'move generation mismatch'
+                          m=chess.Move.from_uci(r['move']);assert m in b.legal_moves
+                          grades[r['grade']]+=1;searched[str(r['depth'])]+=1
+                          best=teacher.analyse(b,chess.engine.Limit(depth=8),game=gamekey)
+                          played=teacher.analyse(b,chess.engine.Limit(depth=8),root_moves=[m],game=gamekey)
+                          a=best['score'].pov(color);c=played['score'].pov(color)
+                          loss=None
+                          if not a.is_mate() and not c.is_mate():
+                              loss=max(0,a.score()-c.score());losses.append(loss)
+                          elif (not a.is_mate() and c.is_mate() and c.score(mate_score=100000)<0) or (a.is_mate() and a.score(mate_score=100000)>0 and (not c.is_mate() or c.score(mate_score=100000)<0)):
+                              mate_errors+=1;loss=400
+                          bm=best['pv'][0]
+                          if mode=='train' and loss is not None and loss>=65 and bm!=m:
+                              lessons.append(dict(fen=fen,played=m.uci(),best=bm.uci(),loss=loss/100))
+                      else:
+                          m=sf.play(b,chess.engine.Limit(depth=dep),game=gamekey).move
+                          pc=b.piece_type_at(m.from_square);file=chess.square_file(m.to_square)
+                          obs.append(dict(capture=b.is_capture(m),check=b.gives_check(m),earlyQueen=b.fullmove_number<7 and pc==chess.QUEEN,pawn=pc==chess.PAWN,wing=pc==chess.PAWN and file in (0,1,6,7),center=pc==chess.PAWN and file in (3,4),castle=b.is_castling(m),repeat=b.fullmove_number<=10 and pc!=chess.PAWN and len(hist)>=2 and hist[-2][2:4]==m.uci()[:2],opening=b.fullmove_number<=10))
+                      hist.append(m.uci());b.push(m);node=node.add_variation(m)
+                  outcome=b.outcome(claim_draw=True);result=outcome.result() if outcome else '*'
+                  g.headers['Result']=result;g.headers['Termination']=outcome.termination.name if outcome else '200-ply cap'
+                  pgn.write(str(g)+'\n\n');pgn.flush()
+                  wdl='unfinished' if not outcome else 'draw' if outcome.winner is None else 'win' if outcome.winner==color else 'loss'
+                  nlearn=0
+                  if mode=='train':
+                      old=model['lessons'];model=ask(cmd='learn',model=model,lessons=lessons);nlearn=model['lessons']-old
+                      for lesson in lessons:lessonlog.write(json.dumps({'game':i+1,**lesson})+'\n')
+                      lessonlog.flush()
+                      (out/f'{prefix}-model.json').write_text(json.dumps(model,indent=2))
+                  row=dict(mode=mode,variant=variant,depth=dep,opening=name,color='white' if color else 'black',result=result,wdl=wdl,termination=g.headers['Termination'],plies=len(hist),grades=dict(grades),search_depths=dict(searched),cp_loss_sum=sum(losses),cp_loss_n=len(losses),mate_errors=mate_errors,lessons=nlearn,seconds=round(time.monotonic()-start,2))
+                  rows.append(row);(out/f'{prefix}-games.json').write_text(json.dumps(rows,indent=2))
+                  print('GAME',i+1,'/',len(schedule),json.dumps(row),flush=True)
+          sf.quit();teacher.quit();worker.terminate()
+          assert len(rows)==(100 if mode=='train' else 40)
+          print('DONE',mode,shard,len(rows),round(time.monotonic()-start_all,2),flush=True)
+          PY
+          /tmp/balikci-venv/bin/python -u /tmp/tournament.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-${{ matrix.shard }}
+          path: results/
+  summary:
+    needs: [train, merge, evaluate]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*'
+          path: all-results
+      - name: Verify and aggregate all recorded games
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          from collections import Counter
+          rows=[]
+          for p in sorted(Path('all-results').rglob('*-games.json')):
+              rows.extend(json.loads(p.read_text()))
+          def stats(g):
+              c=Counter(x['wdl'] for x in g);n=sum(x['cp_loss_n'] for x in g)
+              sd=sum((Counter(x['search_depths']) for x in g),Counter())
+              return dict(games=len(g),wins=c['win'],draws=c['draw'],losses=c['loss'],unfinished=c['unfinished'],points=c['win']+c['draw']/2,mean_cp_loss=round(sum(x['cp_loss_sum'] for x in g)/n,2) if n else None,reviewed_nonmate_moves=n,mate_errors=sum(x['mate_errors'] for x in g),grades=dict(sum((Counter(x['grades']) for x in g),Counter())),search_depths=dict(sd),lessons=sum(x['lessons'] for x in g))
+          result={'overall':stats(rows),'by_variant':{v:stats([x for x in rows if x['variant']==v]) for v in ['learning','baseline','trained']},'by_depth':{str(d):{v:stats([x for x in rows if x['depth']==d and x['variant']==v]) for v in ['learning','baseline','trained']} for d in [1,2,3,4,6]}}
+          Path('all-results/summary.json').write_text(json.dumps(result,indent=2))
+          print(json.dumps(result,indent=2))
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write('# Recorded '+str(len(rows))+'/1000 games\n\n')
+              f.write('| Group | Games | W | D | L | Unfinished | Mean CP loss | Lessons |\n|---|---:|---:|---:|---:|---:|---:|---:|\n')
+              for v,s in result['by_variant'].items():
+                  f.write(f"| {v} | {s['games']} | {s['wins']} | {s['draws']} | {s['losses']} | {s['unfinished']} | {s['mean_cp_loss']} | {s['lessons']} |\n")
+          assert len(rows)==1000
+          assert [result['by_variant'][v]['games'] for v in ['learning','baseline','trained']]==[800,100,100]
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: complete-1000-report
+          path: all-results/
