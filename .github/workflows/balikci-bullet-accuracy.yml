@@ -1,0 +1,112 @@
+name: Balikci Bullet accuracy and relative rating
+on:
+  workflow_run:
+    workflows: ['Balikci Turbo - 100 bullet games 1+0']
+    types: [completed]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  accuracy:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.id == 47100582777 && github.event.workflow_run.conclusion == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0,1,2,3,4,5,6,7,8,9]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: bullet-${{ matrix.shard }}
+          path: input
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: 47100582777
+      - name: Install evaluation engine
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y stockfish
+          python3 -m venv /tmp/chess-venv
+          /tmp/chess-venv/bin/pip install python-chess==1.999
+      - name: Evaluate both players from actual PGN
+        run: |
+          /tmp/chess-venv/bin/python - <<'PY'
+          import chess, chess.pgn, chess.engine, os, json, math
+          from pathlib import Path
+          shard=int(os.environ['SHARD'])
+          p=Path('input')/f'bullet-{shard}.pgn'
+          meta=json.loads((Path('input')/f'bullet-{shard}.json').read_text())
+          sf=chess.engine.SimpleEngine.popen_uci('/usr/games/stockfish')
+          sf.configure({'Threads':1,'Hash':64,'Skill Level':20})
+          openings={'Initial':0,'Italian':5,'Ruy Lopez':5,'Sicilian':2,'French':4,'Caro-Kann':4,'Queens Gambit':3,'Kings Indian':6,'English':2,'Kings Gambit':3,'Alien setup':10,'Scotch':5,'Pirc':6,'Scandinavian':4,'Vienna':4,'Dutch':2,'Benko setup':6,'Reti':3,'London':4,'Evans setup':7,'Budapest':4,'Nimzo Indian':6,'Slav':4,'Danish':5,'Smith Morra':5}
+          def winpct(score):
+              if score.is_mate(): return 100.0 if score.mate()>0 else 0.0
+              return 100/(1+math.exp(-.00368208*max(-3000,min(3000,score.score()))))
+          def evalwhite(board, game):
+              outcome=board.outcome()
+              if outcome:
+                  return 50.0 if outcome.winner is None else 100.0 if outcome.winner else 0.0
+              return winpct(sf.analyse(board,chess.engine.Limit(depth=10),game=game)['score'].white())
+          rows=[]
+          with p.open() as f:
+              for item in meta:
+                  g=chess.pgn.read_game(f)
+                  assert g is not None and not g.errors
+                  board=g.board();moves=list(g.mainline_moves())
+                  assert len(moves)==item['plies']
+                  for m in moves[:openings[item['opening']]]:board.push(m)
+                  game=object();before=evalwhite(board,game)
+                  acc={'balikci':[],'stockfish':[]}
+                  for m in moves[openings[item['opening']]:]:
+                      white=board.turn;board.push(m);after=evalwhite(board,game)
+                      loss=max(0,(before-after) if white else (after-before))
+                      value=max(0,min(100,103.1668*math.exp(-.04354*loss)-3.1669))
+                      who='balikci' if white==(item['color']=='white') else 'stockfish'
+                      acc[who].append(value);before=after
+                  rows.append({**item,'accuracy':{k:{'sum':sum(v),'n':len(v),'mean':sum(v)/len(v) if v else None} for k,v in acc.items()}})
+                  print('ACCURACY',item['pair'],item['color'],rows[-1]['accuracy'],flush=True)
+          sf.quit()
+          Path('out').mkdir(exist_ok=True)
+          (Path('out')/f'accuracy-{shard}.json').write_text(json.dumps(rows,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: accuracy-${{ matrix.shard }}
+          path: out/
+  summary:
+    needs: accuracy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: accuracy-*
+          path: results
+          merge-multiple: true
+      - name: Calculate accuracy and relative Elo
+        run: |
+          python3 - <<'PY'
+          import json,math,os
+          from pathlib import Path
+          rows=[]
+          for p in Path('results').glob('accuracy-*.json'):rows.extend(json.loads(p.read_text()))
+          assert len(rows)==100
+          out={'games':len(rows),'accuracy_method':'Approximate Lichess-style win probability transformation, arithmetic mean per played move, Stockfish depth 10, forced opening moves excluded; not official Lichess accuracy'}
+          for k in ['balikci','stockfish']:
+              n=sum(x['accuracy'][k]['n'] for x in rows)
+              out[k]={'accuracy_pct':round(sum(x['accuracy'][k]['sum'] for x in rows)/n,2),'reviewed_moves':n}
+          finished=[x for x in rows if x['wdl']!='unfinished']
+          score=sum(1 if x['wdl']=='win' else .5 if x['wdl']=='draw' else 0 for x in finished)/len(finished)
+          out['score_fraction']=score
+          out['relative_elo_balikci_minus_stockfish']=round(400*math.log10(score/(1-score)),1) if 0<score<1 else None
+          out['absolute_elo']='Not identifiable from an uncalibrated single opponent; no finite raw estimate if score is 0 or 1.'
+          print(json.dumps(out,indent=2))
+          Path('results/accuracy-summary.json').write_text(json.dumps(out,indent=2))
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write('## Accuracy and relative Elo\n\n```json\n'+json.dumps(out,indent=2)+'\n```\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: accuracy-and-relative-elo
+          path: results/
