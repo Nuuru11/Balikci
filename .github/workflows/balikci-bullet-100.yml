@@ -1,0 +1,183 @@
+name: Balikci Turbo - 100 bullet games 1+0
+on:
+  push:
+    paths:
+      - '.github/workflows/balikci-bullet-100.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bullet:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0,1,2,3,4,5,6,7,8,9]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Stockfish
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y stockfish
+          python3 -m venv /tmp/balikci-venv
+          /tmp/balikci-venv/bin/pip install python-chess==1.999
+      - name: Verify pinned engine and play 10 timed games
+        shell: bash
+        run: |
+          test "$(git hash-object balikci-v05.html)" = "e1b2410b3829da269275c7c17b9becc3a0363a00"
+          cat > /tmp/bullet-worker.js <<'JS'
+          const fs=require('fs'),readline=require('readline');
+          const html=fs.readFileSync('balikci-v05.html','utf8'),script=html.match(/<script>([\s\S]*?)<\/script>/)[1],mod={exports:{}};
+          new Function('module',script)(mod);const e=mod.exports;
+          const model={schema:'balikci-v04',games:800,lessons:10549,weights:[0.062207827394622627,0.12666192662917453,-0.6201248946637326,-0.21669296006888172,-0.5790053094399952,0.3984071033316813,0.05472795520358384,-0.0199137286811349,-0.27695533504835584]};
+          if(!e.validModel(model))throw Error('Invalid trained model');
+          readline.createInterface({input:process.stdin}).on('line',line=>{try{const q=JSON.parse(line),s=e.fen(q.fen),p=e.profileFrom(q.observed||[]),r=e.engineTask({kind:'move',s,hist:q.hist,profile:p,risk:.85,model,settings:{ms:q.ms,nodes:1000000,maxDepth:10,seed:q.seed}});console.log(JSON.stringify({...r,legal:e.legal(s).map(e.key)}));}catch(err){console.log(JSON.stringify({error:String(err)}));}});
+          JS
+          cat > /tmp/bullet.py <<'PY'
+          import chess, chess.engine, chess.pgn, json, os, subprocess, time, select, math
+          from pathlib import Path
+          from collections import Counter
+          shard=int(os.environ['SHARD'])
+          out=Path('results');out.mkdir(exist_ok=True)
+          openings=[
+           ('Initial',''),('Italian','e4 e5 Nf3 Nc6 Bc4'),('Ruy Lopez','e4 e5 Nf3 Nc6 Bb5'),
+           ('Sicilian','e4 c5'),('French','e4 e6 d4 d5'),('Caro-Kann','e4 c6 d4 d5'),
+           ('Queens Gambit','d4 d5 c4'),('Kings Indian','d4 Nf6 c4 g6 Nc3 Bg7'),
+           ('English','c4 e5'),('Kings Gambit','e4 e5 f4'),
+           ('Alien setup','e4 c6 d4 d5 Nc3 dxe4 Nxe4 Nf6 Ng5 h6'),
+           ('Scotch','e4 e5 Nf3 Nc6 d4'),('Pirc','e4 d6 d4 Nf6 Nc3 g6'),
+           ('Scandinavian','e4 d5 exd5 Qxd5'),('Vienna','e4 e5 Nc3 Nf6'),
+           ('Dutch','d4 f5'),('Benko setup','d4 Nf6 c4 c5 d5 b5'),
+           ('Reti','Nf3 d5 c4'),('London','d4 d5 Bf4 Nf6'),
+           ('Evans setup','e4 e5 Nf3 Nc6 Bc4 Bc5 b4'),('Budapest','d4 Nf6 c4 e5'),
+           ('Nimzo Indian','d4 Nf6 c4 e6 Nc3 Bb4'),('Slav','d4 d5 c4 c6'),
+           ('Danish','e4 e5 d4 exd4 c3'),('Smith Morra','e4 c5 d4 cxd4 c3')]
+          for _,line in openings:
+              b=chess.Board()
+              for san in line.split():b.push_san(san)
+          def new_worker():
+              return subprocess.Popen(['node','/tmp/bullet-worker.js'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,bufsize=1)
+          def stop_worker(w):
+              if w.poll() is None:w.kill()
+              w.wait()
+          def ask(w,q,remaining):
+              w.stdin.write(json.dumps(q)+'\n');w.stdin.flush()
+              ready,_,_=select.select([w.stdout],[],[],max(0,remaining))
+              if not ready:return None
+              line=w.stdout.readline()
+              if not line:raise RuntimeError('Balikci worker exited')
+              r=json.loads(line)
+              if 'error' in r:raise RuntimeError(r['error'])
+              return r
+          sf=chess.engine.SimpleEngine.popen_uci('/usr/games/stockfish',timeout=10)
+          teacher=chess.engine.SimpleEngine.popen_uci('/usr/games/stockfish',timeout=10)
+          for engine in (sf,teacher):engine.configure({'Threads':1,'Hash':64,'Skill Level':20})
+          print('REFERENCE',sf.id,flush=True)
+          def flag(b,col):
+              return ('1/2-1/2' if b.has_insufficient_material(not col) else '0-1' if col else '1-0','TIME_FORFEIT')
+          def observe(b,m,hist):
+              p=b.piece_type_at(m.from_square);f=chess.square_file(m.to_square)
+              return dict(capture=b.is_capture(m),check=b.gives_check(m),earlyQueen=b.fullmove_number<7 and p==chess.QUEEN,pawn=p==chess.PAWN,wing=p==chess.PAWN and f in (0,1,6,7),center=p==chess.PAWN and f in (3,4),castle=b.is_castling(m),repeat=b.fullmove_number<=10 and p!=chess.PAWN and len(hist)>=2 and hist[-2][2:4]==m.uci()[:2],opening=b.fullmove_number<=10)
+          rows=[]
+          with (out/f'bullet-{shard}.pgn').open('w') as pgn:
+              for pair in range(shard*5,shard*5+5):
+                  name,line=openings[pair%25]
+                  for color in (chess.WHITE,chess.BLACK):
+                      w=new_worker();b=chess.Board();gamekey=object();g=chess.pgn.Game()
+                      g.headers.update({'Event':'Balikci Turbo vs Stockfish 1+0','White':'Balikci v0.5.2 trained' if color else sf.id['name'],'Black':sf.id['name'] if color else 'Balikci v0.5.2 trained','TimeControl':'60+0','Opening':name,'Round':str(2*pair+(1 if color else 2))})
+                      node=g;hist=[];obs=[];clocks={True:60.0,False:60.0};depths=Counter();times=[];review_positions=[];result='*';reason='PLY_SAFETY_CAP';start=time.monotonic()
+                      for san in line.split():
+                          m=b.parse_san(san);hist.append(m.uci());b.push(m);node=node.add_variation(m)
+                      try:
+                          for _ in range(1000-len(hist)):
+                              outcome=b.outcome(claim_draw=True)
+                              if outcome:result=outcome.result();reason=outcome.termination.name;break
+                              turn=b.turn;remaining=clocks[turn]
+                              if remaining<=0:result,reason=flag(b,turn);break
+                              if turn==color:
+                                  # Spend clock on stronger search rather than the phone UI's 750 ms cap.
+                                  # Reserve time for many future moves; permit more time when in check.
+                                  expected=max(14,40-b.fullmove_number//3)
+                                  budget=min(remaining*.10,remaining/expected*(1.4 if b.is_check() else 1.0),4.0)
+                                  budget=max(.005,min(budget,remaining-.015))
+                                  q=dict(fen=b.fen(en_passant='fen'),hist=hist,observed=obs,ms=max(1,int(budget*1000)),seed=str(pair))
+                                  t=time.monotonic();r=ask(w,q,remaining);elapsed=time.monotonic()-t;clocks[turn]-=elapsed
+                                  times.append(elapsed)
+                                  if r is None or clocks[turn]<=0:clocks[turn]=max(0,clocks[turn]);result,reason=flag(b,turn);break
+                                  assert set(r['legal'])=={m.uci() for m in b.legal_moves},'legal move generation mismatch'
+                                  m=chess.Move.from_uci(r['uci']);depths[str(r['depth'])]+=1
+                                  review_positions.append((b.copy(stack=True),m))
+                              else:
+                                  limit=chess.engine.Limit(white_clock=max(.001,clocks[True]),black_clock=max(.001,clocks[False]),white_inc=0,black_inc=0)
+                                  t=time.monotonic();r=sf.play(b,limit,game=gamekey);elapsed=time.monotonic()-t;clocks[turn]-=elapsed
+                                  if clocks[turn]<=0:clocks[turn]=0;result,reason=flag(b,turn);break
+                                  m=r.move;assert m is not None
+                                  obs.append(observe(b,m,hist))
+                              assert m in b.legal_moves,'illegal move'
+                              hist.append(m.uci());b.push(m);node=node.add_variation(m);node.set_clock(max(0,clocks[turn]))
+                          if result=='*':
+                              outcome=b.outcome(claim_draw=True)
+                              if outcome:result=outcome.result();reason=outcome.termination.name
+                      finally:stop_worker(w)
+                      g.headers['Result']=result;g.headers['Termination']=reason
+                      pgn.write(str(g)+'\n\n');pgn.flush()
+                      game_seconds=round(time.monotonic()-start,3)
+                      losses=[];mate_errors=0
+                      # Reference review happens AFTER play, so it never consumes either clock.
+                      reviewkey=object()
+                      for pos,m in review_positions:
+                          best=teacher.analyse(pos,chess.engine.Limit(depth=10),game=reviewkey)['score'].pov(color)
+                          played=teacher.analyse(pos,chess.engine.Limit(depth=10),root_moves=[m],game=reviewkey)['score'].pov(color)
+                          if not best.is_mate() and not played.is_mate():losses.append(max(0,best.score()-played.score()))
+                          elif (not best.is_mate() and played.is_mate() and played.score(mate_score=100000)<0) or (best.is_mate() and best.score(mate_score=100000)>0 and (not played.is_mate() or played.score(mate_score=100000)<0)):mate_errors+=1
+                      wdl='unfinished' if result=='*' else 'draw' if result=='1/2-1/2' else 'win' if (result=='1-0')==color else 'loss'
+                      row=dict(pair=pair,opening=name,color='white' if color else 'black',wdl=wdl,result=result,termination=reason,plies=len(hist),balikci_moves=sum(depths.values()),depths=dict(depths),white_clock=round(max(0,clocks[True]),3),black_clock=round(max(0,clocks[False]),3),flagged=('balikci' if clocks[color]<=0 else 'stockfish' if clocks[not color]<=0 else None) if reason=='TIME_FORFEIT' else None,think_seconds=sum(times),think_calls=len(times),max_think=max(times,default=0),game_seconds=game_seconds,cp_loss_sum=sum(losses),cp_loss_n=len(losses),mate_errors=mate_errors)
+                      rows.append(row);(out/f'bullet-{shard}.json').write_text(json.dumps(rows,indent=2))
+                      print('GAME',len(rows),'/10',json.dumps(row),flush=True)
+          sf.quit();teacher.quit()
+          assert len(rows)==10
+          PY
+          /tmp/balikci-venv/bin/python -u /tmp/bullet.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bullet-${{ matrix.shard }}
+          path: results/
+  summary:
+    needs: bullet
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bullet-*
+          path: results
+          merge-multiple: true
+      - name: Aggregate 1+0 results
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from collections import Counter
+          rows=[]
+          for p in sorted(Path('results').glob('bullet-*.json')):rows.extend(json.loads(p.read_text()))
+          def stats(g):
+              c=Counter(x['wdl'] for x in g);n=sum(x['cp_loss_n'] for x in g);calls=sum(x['think_calls'] for x in g)
+              return dict(games=len(g),wins=c['win'],draws=c['draw'],losses=c['loss'],unfinished=c['unfinished'],points=c['win']+c['draw']/2,mean_cp_loss=round(sum(x['cp_loss_sum'] for x in g)/n,2) if n else None,reviewed_nonmate_moves=n,mate_errors=sum(x['mate_errors'] for x in g),depths=dict(sum((Counter(x['depths']) for x in g),Counter())),flagged=dict(Counter(x['flagged'] for x in g if x['flagged'])),mean_think_ms=round(1000*sum(x['think_seconds'] for x in g)/calls,2) if calls else None,max_think_ms=round(1000*max((x['max_think'] for x in g),default=0),2),terminations=dict(Counter(x['termination'] for x in g)))
+          report={'time_control':'60+0','engine_blob':'e1b2410b3829da269275c7c17b9becc3a0363a00','training_lessons':10549,'stockfish_skill':20,'overall':stats(rows),'by_color':{c:stats([x for x in rows if x['color']==c]) for c in ['white','black']},'by_opening':{o:stats([x for x in rows if x['opening']==o]) for o in sorted({x['opening'] for x in rows})}}
+          Path('results/summary.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write('# 1+0 bullet: '+str(len(rows))+'/100 games recorded\n\n')
+              for k,v in report['overall'].items():f.write(f'- {k}: {v}\n')
+          assert len(rows)==100 and len({(x['pair'],x['color']) for x in rows})==100
+          assert all(x['result']!='*' for x in rows),'Unfinished games'
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bullet-100-report
+          path: results/
