@@ -1,0 +1,52 @@
+name: Balikci v0.7 human move agreement
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/balikci-human-study.yml'
+permissions:
+  contents: read
+jobs:
+  study:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: |
+          python3 -m venv /tmp/study
+          /tmp/study/bin/pip install python-chess==1.999 zstandard==0.23.0
+      - name: Stream first 50000 complete public rated games
+        run: |
+          /tmp/study/bin/python - <<'PY'
+          import urllib.request,io,zstandard
+          url='https://database.lichess.org/standard/lichess_db_standard_rated_2025-01.pgn.zst'
+          request=urllib.request.Request(url,headers={'User-Agent':'BalikciOfflineResearch/0.7'})
+          count=0
+          with urllib.request.urlopen(request,timeout=60) as response:
+              with zstandard.ZstdDecompressor().stream_reader(response) as reader:
+                  with io.TextIOWrapper(reader,encoding='utf-8',errors='replace') as lines,open('/tmp/human.pgn','w',encoding='utf-8') as out:
+                      for line in lines:
+                          if line.startswith('[Event '):
+                              if count==50000:break
+                              count+=1
+                          out.write(line)
+          assert count==50000,count
+          print('Downloaded prefix:',count,'games; January 2025')
+          PY
+      - name: Compare 1000 human moves offline
+        run: |
+          mkdir -p results
+          /tmp/study/bin/python cloud/human-similarity.py /tmp/human.pgn --samples 1000 --min-elo 1500 --max-elo 1800 --time-control 60+0 --ms 500 --max-games 50000 | tee results/human-agreement.json
+          python3 - <<'PY'
+          import json
+          r=json.load(open('results/human-agreement.json'))
+          assert r['samples']==1000, r
+          PY
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: human-move-agreement
+          path: results/
