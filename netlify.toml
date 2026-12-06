@@ -1,0 +1,12 @@
+# Publish only the browser interface; never publish cloud data or secrets.
+[build]
+  command = "mkdir -p dist && cp balikci-v07.html dist/index.html && cp balikci-v07.html dist/balikci-v07.html"
+  publish = "dist"
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "no-referrer"
+    X-Frame-Options = "DENY"
+    Cache-Control = "no-cache"
