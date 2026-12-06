@@ -24,7 +24,7 @@ with open(a.pgn,encoding="utf-8",errors="replace") as f:
         except (KeyError,ValueError):continue
         b=g.board();hist=[];positions=[]
         for m in g.mainline_moves():
-            if len(hist)>=8 and b.legal_moves.count()>1:
+            if len(hist)>=16 and b.legal_moves.count()>1:
                 positions.append(dict(fen=b.fen(en_passant="fen"),hist=hist[:],human=m.uci()))
             hist.append(m.uci());b.push(m)
         if not positions:continue
@@ -52,4 +52,4 @@ try:
 finally:
     proc.stdin.close();proc.terminate();proc.wait()
 n=len(pool);x=hits/n;z=1.96;den=1+z*z/n;center=(x+z*z/(2*n))/den;margin=z*math.sqrt(x*(1-x)/n+z*z/(4*n*n))/den
-print(json.dumps(dict(samples=n,eligible_games=eligible,matches=hits,top1_pct=round(100*x,2),approx_wilson_interval_pct=[round(100*(center-margin),2),round(100*(center+margin),2)],elo_band=[a.min_elo,a.max_elo],time_control=a.time_control,engine_ms=a.ms,limitations="One non-forced post-opening position per game; no opponent profile or experience memory; assumes human-only PGN; interval ignores correlations; not a probability of human identity."),indent=2))
+print(json.dumps(dict(samples=n,eligible_games=eligible,matches=hits,top1_pct=round(100*x,2),approx_wilson_interval_pct=[round(100*(center-margin),2),round(100*(center+margin),2)],elo_band=[a.min_elo,a.max_elo],time_control=a.time_control,engine_ms=a.ms,limitations="One non-forced position after 16 plies per game; no opponent profile or experience memory; assumes human-only PGN; interval ignores correlations; not a probability of human identity."),indent=2))
