@@ -1,0 +1,21 @@
+name: Balikci Cloud offline test
+on:
+  push:
+    paths:
+      - 'cloud/**'
+      - '.github/workflows/balikci-cloud-test.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --check cloud/bot.cjs
+      - run: node cloud/bot.cjs --self-test
+      - run: python3 -m py_compile cloud/human-similarity.py
