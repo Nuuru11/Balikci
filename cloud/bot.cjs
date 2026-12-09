@@ -9,7 +9,7 @@ const model={schema:'balikci-v04',games:800,lessons:10549,weights:[0.06220782739
 function rebuild(initial,moves,col,prior={}){let s=e.fen(initial==='startpos'||!initial?undefined:initial),states=[s],hist=[],observed=[];for(const u of moves.trim().split(/\s+/).filter(Boolean)){const m=e.legal(s).find(x=>e.key(x)===u);if(!m)throw Error('Illegal game move '+u);if(s.t!==col)observed.push(e.observe(s,m,hist));hist.push(u);s=e.apply(s,m);states.push(s);}return {s,states,hist,observed,profile:{...e.profileFrom(observed,prior.profile||{}),openingMemory:prior.openingMemory||{}}};}
 function incomingAllowed(c){return c?.variant?.key==='standard'&&c.timeControl?.type==='clock'&&['bullet','blitz','rapid','classical'].includes(c.speed)&&Number.isFinite(c.timeControl.limit)&&Number.isFinite(c.timeControl.increment);}
 function outgoingClock(n){return n%2===0?{limit:600,increment:0}:{limit:900,increment:5};}
-function candidates(users,self,rating,recent,now){return users.filter(u=>u.title==='BOT'&&typeof u.id==='string'&&u.id.toLowerCase()!==self.toLowerCase()&&!u.disabled&&!u.playing&&Number.isFinite(u.perfs?.rapid?.rating)&&Math.abs(u.perfs.rapid.rating-rating)<=400&&now-(recent[u.id.toLowerCase()]||0)>=3600000).sort((a,b)=>Math.abs(a.perfs.rapid.rating-rating)-Math.abs(b.perfs.rapid.rating-rating));}
+function candidates(users,self,rating,recent,now){return users.filter(u=>u.title==='BOT'&&typeof u.id==='string'&&u.id.toLowerCase()!==self.toLowerCase()&&!u.disabled&&!u.playing&&Number.isFinite(u.perfs?.rapid?.rating)&&now-(recent[u.id.toLowerCase()]||0)>=3600000).sort((a,b)=>Math.abs(a.perfs.rapid.rating-rating)-Math.abs(b.perfs.rapid.rating-rating));}
 if(!isMainThread){try{parentPort.postMessage({ok:true,result:e.engineTask(workerData)});}catch(err){parentPort.postMessage({ok:false,error:String(err)});}}
 else if(process.argv.includes('--self-test')){
  const assert=require('node:assert/strict');const a=rebuild('startpos','e2e4 e7e5 g1f3',-1);assert.equal(a.hist.length,3);assert.equal(a.s.t,-1);
@@ -34,15 +34,16 @@ if(state.status!=='started'){await finishGame(id,initial,state,col,opponent);ret
 }catch(err){if(stop.signal.aborted)return;if([401,403].includes(err.status)){stop.abort();throw err;}if(err.status===404)return;log('Game reconnect',id,err.message);}attempts++;await sleep(Math.min(30000,1000*2**Math.min(attempts,5)),undefined,{signal:stop.signal}).catch(()=>{});}}
 function launch(id){if(!id||active)return;active=id;pending=null;inbox.delete(id);game(id).catch(err=>log('Game stopped',err.message)).finally(()=>{active=null;nextSearch=Math.max(nextSearch,Date.now()+30000);});}
 async function syncGames(){const r=await(await api('/api/account/playing')).json();const g=r.nowPlaying?.[0];if(g)launch(g.gameId||g.fullId?.slice(0,8));}
+async function clearOutgoing(){const list=await(await api('/api/challenge')).json();if(!Array.isArray(list.out))throw Error('Cannot verify outstanding outgoing challenges');for(const c of list.out){if(!c.id)throw Error('Missing outgoing challenge ID');try{const r=await api('/api/challenge/'+enc(c.id)+'/cancel','POST');await r.body?.cancel();log('Canceled outstanding challenge',c.id);}catch(err){if(err.status!==404)throw err;}}}
 async function matchmaking(){while(!stop.signal.aborted){try{
  await sleep(1000,undefined,{signal:stop.signal});if(!connected||active||Date.now()<rateUntil)continue;
  if(pending&&pending.until>Date.now())continue;
- if(pending){pending=null;await syncGames();if(active)continue;}
+ if(pending){const expired=pending;if(expired.outgoing){await clearOutgoing();if(pending===expired)pending=null;}else pending=null;await syncGames();if(active)continue;}
  for(const [id,c] of inbox){if(c.until<Date.now())inbox.delete(id);}
  const first=inbox.entries().next().value;
  if(first){const [id]=first;inbox.delete(id);pending={id,until:Date.now()+25000};try{const response=await api('/api/challenge/'+enc(id)+'/accept','POST');await response.body?.cancel();log('Accepted incoming challenge',id);}catch(err){pending=null;throw err;}continue;}
  if(Date.now()<nextSearch)continue;
- nextSearch=Date.now()+120000;
+ nextSearch=Date.now()+60000;
  await syncGames();if(active||inbox.size||!connected)continue;
  const profile=await(await api('/api/account')).json();
  const rating=profile.perfs?.rapid?.rating??1500;
@@ -50,15 +51,15 @@ async function matchmaking(){while(!stop.signal.aborted){try{
  if(active||pending||inbox.size||!connected)continue;
  const now=Date.now();for(const id of Object.keys(recent))if(now-recent[id]>86400000)delete recent[id];
  const choices=candidates(users,account.id,rating,recent,now);if(!choices.length){log('No eligible online BOT opponent');continue;}
- const opponent=choices[Math.floor(Math.random()*Math.min(10,choices.length))];const time=outgoingClock(clockIndex++);
+ const opponent=choices[Math.floor(Math.random()*choices.length)];const time=outgoingClock(clockIndex++);
  recent[opponent.id.toLowerCase()]=now;save();
- const reservation={id:null,until:Date.now()+35000};pending=reservation;
- try{const r=await(await api('/api/challenge/'+enc(opponent.id),'POST',false,{'clock.limit':String(time.limit),'clock.increment':String(time.increment),rated:'true',variant:'standard',color:'random'})).json();const id=r.challenge?.id||r.id;if(!id)throw Error('Challenge response missing ID');if(pending===reservation)pending.id=id;log('Outgoing rated challenge',opponent.id,time.limit/60+'+'+time.increment,id);}catch(err){if(pending===reservation)pending=null;throw err;}
+ const reservation={id:null,outgoing:true,until:Date.now()+35000};pending=reservation;
+ try{const r=await(await api('/api/challenge/'+enc(opponent.id),'POST',false,{'clock.limit':String(time.limit),'clock.increment':String(time.increment),rated:'true',variant:'standard',color:'random'})).json();const id=r.challenge?.id||r.id;if(!id)throw Error('Challenge response missing ID');if(pending===reservation)pending.id=id;log('Outgoing rated challenge',opponent.id,time.limit/60+'+'+time.increment,id);}catch(err){if(pending===reservation)pending.until=Date.now();throw err;}
  }catch(err){if(stop.signal.aborted)return;log('Matchmaking retry',err.message);if([401,403].includes(err.status))nextSearch=Math.max(nextSearch,Date.now()+300000);}
 }}
 async function run(){account=await(await api('/api/account')).json();const identity=String(account.id||'');if(!/^[a-zA-Z0-9_-]{2,40}$/.test(identity))throw Error('Invalid account identity returned by Lichess');log('Authenticated account',identity,'title',account.title||'(none)');if(account.title!=='BOT'){const profile=await(await api('/api/user/'+enc(identity))).json();log('Public profile',profile.id,'title',profile.title||'(none)');if(profile.id!==identity||profile.title!=='BOT'||account.title)throw Error('Official BOT status could not be verified for the authenticated account.');}
- log('Connected BOT',account.username,'incoming standard timed; outgoing rated 10+0 / 15+5');
- await syncGames();matchmaking().catch(err=>{log('Matchmaking stopped',err.message);stop.abort();});
+ log('Connected BOT',account.username,'incoming standard timed; outgoing rated 10+0 / 15+5; expanded BOT pool');
+ await syncGames();if(!active)await clearOutgoing();matchmaking().catch(err=>{log('Matchmaking stopped',err.message);stop.abort();});
  while(!stop.signal.aborted){try{const stream=await api('/api/stream/event','GET',true);connected=true;for await(const event of lines(stream)){if(event.type==='gameStart')launch(event.game.gameId||event.game.id);else if(event.type==='challenge'){const c=event.challenge;if(c.challenger?.id?.toLowerCase()===identity.toLowerCase())continue;if(incomingAllowed(c)){inbox.set(c.id,{until:Date.now()+19000});log('Incoming standard challenge',c.id,c.speed,c.rated?'rated':'casual');}}else if(['challengeCanceled','challengeDeclined'].includes(event.type)){const id=event.challenge?.id;inbox.delete(id);if(pending?.id===id)pending=null;}}}catch(err){if(stop.signal.aborted)break;if([401,403].includes(err.status))throw err;log('Event reconnect',err.message);}finally{connected=false;}if(!stop.signal.aborted){await sleep(3000,undefined,{signal:stop.signal}).catch(()=>{});try{await syncGames();}catch(err){log('Game sync retry',err.message);}}}}
 run().catch(err=>{log('Stopped:',err.message);process.exitCode=1;stop.abort();});
 }
